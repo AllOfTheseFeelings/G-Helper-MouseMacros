@@ -417,6 +417,42 @@ namespace GHelper
 
         // ───────────────────────── import / export ─────────────────────────
 
+        /// <summary>
+        /// G-Helper's main thread is MTA, and Windows file dialogs need an STA thread (calling them directly
+        /// throws), so they run on their own STA thread — the same way G-Helper's profile Import/Export does.
+        /// </summary>
+        static string[]? ShowFileDialog(Func<FileDialog> create)
+        {
+            string[]? result = null;
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    using var dialog = create();
+                    if (dialog.ShowDialog() == DialogResult.OK) result = dialog.FileNames;
+                }
+                catch (Exception ex) { error = ex; }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            if (error is not null) throw error;
+            return result;
+        }
+
+        static string ExportFolder
+        {
+            get
+            {
+                string? saved = AppConfig.GetString("mouse_macro_export_dir");
+                return !string.IsNullOrEmpty(saved) && Directory.Exists(saved)
+                    ? saved
+                    : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            }
+            set => AppConfig.Set("mouse_macro_export_dir", value);
+        }
+
         static string SafeFileName(string name)
         {
             foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '-');
@@ -429,18 +465,24 @@ namespace GHelper
             if (dirty && !ConfirmDiscard()) return;
 
             var macros = all ? MacroStore.Macros : new List<MacroDef> { MacroStore.Get(current!.Id)! };
-            using var dialog = new SaveFileDialog
-            {
-                Filter = "Macro text file (*.txt)|*.txt|All files (*.*)|*.*",
-                FileName = all ? "G-Helper macros.txt" : SafeFileName(macros[0].Name) + ".txt",
-                OverwritePrompt = true,
-            };
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            string folder = ExportFolder;
+            string fileName = all ? "G-Helper macros.txt" : SafeFileName(macros[0].Name) + ".txt";
 
             try
             {
-                File.WriteAllText(dialog.FileName, MacroStore.ExportText(macros));
-                SetStatus($"Exported {macros.Count} macro{(macros.Count == 1 ? "" : "s")} to {Path.GetFileName(dialog.FileName)}", RForm.colorEco);
+                var picked = ShowFileDialog(() => new SaveFileDialog
+                {
+                    Filter = "Macro text file (*.txt)|*.txt|All files (*.*)|*.*",
+                    InitialDirectory = folder,
+                    FileName = fileName,
+                    OverwritePrompt = true,
+                });
+                if (picked is null || picked.Length == 0) return;
+
+                string path = picked[0];
+                File.WriteAllText(path, MacroStore.ExportText(macros));
+                ExportFolder = Path.GetDirectoryName(path) ?? folder;
+                SetStatus($"Exported {macros.Count} macro{(macros.Count == 1 ? "" : "s")} to {path}", RForm.colorEco);
             }
             catch (Exception ex)
             {
@@ -451,16 +493,27 @@ namespace GHelper
         void ImportMacros()
         {
             if (!ConfirmDiscard()) return;
-            using var dialog = new OpenFileDialog
+            string[]? files;
+            try
             {
-                Filter = "Macro text file (*.txt)|*.txt|All files (*.*)|*.*",
-                Multiselect = true,
-            };
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                files = ShowFileDialog(() => new OpenFileDialog
+                {
+                    Filter = "Macro text file (*.txt)|*.txt|All files (*.*)|*.*",
+                    InitialDirectory = ExportFolder,
+                    Multiselect = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Couldn't open the file picker: " + ex.Message, RForm.colorTurbo);
+                return;
+            }
+            if (files is null || files.Length == 0) return;
+            ExportFolder = Path.GetDirectoryName(files[0]) ?? ExportFolder;
 
             var imported = new List<MacroDef>();
             var errors = new List<string>();
-            foreach (var file in dialog.FileNames)
+            foreach (var file in files)
             {
                 try
                 {
