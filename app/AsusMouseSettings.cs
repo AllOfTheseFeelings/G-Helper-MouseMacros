@@ -894,7 +894,7 @@ namespace GHelper
 
         private object[] BuildBindingComboItems()
         {
-            var list = new List<object>();
+            var list = new List<object>(Input.MacroBindings.DropdownItems(mouse));
             foreach (var (groupLabel, items) in mouse.BindingGroups)
             {
                 list.Add(new BindingSeparator(groupLabel));
@@ -978,7 +978,7 @@ namespace GHelper
             // Macros button: record keyboard macros played when a button sends F13–F24
             var btnMacros = new UI.RButton
             {
-                Text = "Macros (F13–F24)…",
+                Text = "Macros…",
                 Location = new Point((int)(14 * s), btnReset.Bottom + (int)(8 * s)),
                 Size = new Size((int)(466 * s), (int)(50 * s)),
                 FlatStyle = FlatStyle.Flat,
@@ -993,9 +993,30 @@ namespace GHelper
             };
             btnMacros.Click += ButtonMacros_Click;
             panelLeft.Controls.Add(btnMacros);
+
+            Input.MacroStore.Changed += MacroStore_Changed;
+            FormClosed += (_, _) => Input.MacroStore.Changed -= MacroStore_Changed;
         }
 
         private static MacroEditor? macroEditor;
+
+        private void MacroStore_Changed()
+        {
+            if (IsDisposed || !IsHandleCreated || _bindingCombos.Count == 0) return;
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                _bindingComboItems = BuildBindingComboItems();
+                _updatingBindings = true;
+                foreach (var cmb in _bindingCombos)
+                {
+                    cmb.Items.Clear();
+                    cmb.Items.AddRange(_bindingComboItems);
+                }
+                _updatingBindings = false;
+                VisualizeButtonBindings();
+            });
+        }
 
         private void ButtonMacros_Click(object? sender, EventArgs e)
         {
@@ -1032,8 +1053,15 @@ namespace GHelper
             {
                 // Separator selected — step forward to first real item in group
                 int next = cmb.SelectedIndex + 1;
-                if (next < cmb.Items.Count && cmb.Items[next] is BindingItem)
+                if (next < cmb.Items.Count && cmb.Items[next] is BindingItem or Input.MacroBindingItem)
                     cmb.SelectedIndex = next;
+                return;
+            }
+            if (cmb.SelectedItem is Input.MacroBindingItem macroItem)
+            {
+                if (_shiftLayer || !Input.MacroBindings.Assign(this, mouse, slot, macroItem.MacroId))
+                    VisualizeButtonBindings();
+                Program.inputDispatcher?.RegisterKeys();
                 return;
             }
             if (cmb.SelectedItem is BindingItem item)
@@ -1063,6 +1091,8 @@ namespace GHelper
                 bool locked = _shiftLayer && mouse.ButtonBindings[slot] == AsusMouse.SpeedShiftCode;
                 ushort code = _shiftLayer && !locked ? mouse.GetSpeedShiftBinding(slot) : mouse.ButtonBindings[slot];
                 cmb.Enabled = !locked;
+
+                if (!_shiftLayer && Input.MacroBindings.TrySelect(cmb, mouse, code)) { row++; continue; }
 
                 for (int j = 0; j < cmb.Items.Count; j++)
                 {

@@ -15,20 +15,12 @@ namespace GHelper.Input
 
     public readonly record struct MacroStep(MacroStepKind Kind, Keys Key = Keys.None, int Ms = 0, string? Text = null);
 
-    public sealed class Macro
-    {
-        public required Keys Trigger { get; init; }
-        public required MacroMode Mode { get; init; }
-        public required IReadOnlyList<MacroStep> Steps { get; init; }
-    }
-
     /// <summary>
-    /// Records and plays keyboard macros bound to F13–F24.
+    /// Records and plays keyboard macros.
     ///
-    /// Bind a mouse button to F13–F24 (Mouse settings → Bindings → Keyboard group); the
-    /// mouse sends that key, a low-level keyboard hook swallows it and plays the macro.
-    /// Macros are stored in config.json as plain text scripts ("mouse_macro_F13") so they
-    /// can be edited by hand.
+    /// Macros live in a pool (<see cref="MacroStore"/>). Per mouse profile, a button that runs a macro is
+    /// bound on the mouse to a carrier key F13–F24; a low-level keyboard hook swallows that key and plays
+    /// whatever macro the active profile assigns to it. Scripts are parsed once and cached.
     ///
     /// Script syntax (one command per line, '#' starts a comment):
     ///   down &lt;key&gt;     press and hold a key
@@ -37,7 +29,7 @@ namespace GHelper.Input
     ///   wait &lt;ms&gt;      pause
     ///   type &lt;text&gt;    type literal text (Unicode)
     /// Keys use System.Windows.Forms.Keys names plus friendly aliases (Ctrl, LShift, RAlt, Win,
-    /// Enter, Esc, 0-9, a-z, LButton/RButton/MButton/XButton1/XButton2 for mouse buttons).
+    /// Enter, Esc, 0-9, a-z, Mouse1–Mouse5 / LButton, RButton, MButton, XButton1, XButton2).
     /// </summary>
     public static class MacroEngine
     {
@@ -51,58 +43,28 @@ namespace GHelper.Input
 
         public static bool IsTrigger(Keys key) => key >= FirstTrigger && key <= LastTrigger;
 
-        static string ScriptConfigKey(Keys trigger) => "mouse_macro_" + trigger;
-        static string ModeConfigKey(Keys trigger) => "mouse_macro_mode_" + trigger;
+        // ───────────────────────── active profile map ─────────────────────────
 
-        // ───────────────────────── storage ─────────────────────────
+        // Trigger key → macro for the active profile. A null value is a tombstone: swallow, play nothing.
+        static volatile Dictionary<Keys, MacroDef?> active = new();
 
-        public static string GetScript(Keys trigger) => AppConfig.GetString(ScriptConfigKey(trigger)) ?? "";
+        /// <summary>Raised on the hook thread when a macro starts playing (macro id).</summary>
+        public static event Action<string>? MacroTriggered;
 
-        public static MacroMode GetMode(Keys trigger)
+        /// <summary>Rebuilds the trigger map from the pool and the active profile's assignments.</summary>
+        public static void Rebuild()
         {
-            int mode = AppConfig.Get(ModeConfigKey(trigger), 0);
-            return Enum.IsDefined(typeof(MacroMode), mode) ? (MacroMode)mode : MacroMode.Once;
-        }
-
-        public static void Save(Keys trigger, string script, MacroMode mode)
-        {
-            if (string.IsNullOrWhiteSpace(script))
+            var map = new Dictionary<Keys, MacroDef?>();
+            foreach (var (key, id) in MacroStore.Assignments(MacroStore.ActiveProfile))
             {
-                AppConfig.Remove(ScriptConfigKey(trigger));
-                AppConfig.Remove(ModeConfigKey(trigger));
-            }
-            else
-            {
-                AppConfig.Set(ScriptConfigKey(trigger), script.Replace("\r\n", "\n").Trim());
-                AppConfig.Set(ModeConfigKey(trigger), (int)mode);
-            }
-            Reload();
-        }
-
-        static volatile Dictionary<Keys, Macro> macros = new();
-
-        public static bool HasMacro(Keys trigger) => macros.ContainsKey(trigger);
-
-        public static int StepCount(Keys trigger) =>
-            macros.TryGetValue(trigger, out var m) ? m.Steps.Count(s => s.Kind != MacroStepKind.Wait) : 0;
-
-        public static void Reload()
-        {
-            var loaded = new Dictionary<Keys, Macro>();
-            foreach (var trigger in Triggers)
-            {
-                string script = GetScript(trigger);
-                if (string.IsNullOrWhiteSpace(script)) continue;
-                var steps = Parse(script, out var errors);
-                foreach (var err in errors) Logger.WriteLine($"Macro {trigger}: {err}");
-                if (steps.Count == 0) continue;
-                loaded[trigger] = new Macro { Trigger = trigger, Mode = GetMode(trigger), Steps = steps };
+                var macro = MacroStore.Get(id);
+                map[key] = macro is not null && macro.Steps.Count > 0 ? macro : null;
             }
 
-            // Stop anything playing from the old definitions
             StopAll();
-            macros = loaded;
-            Logger.WriteLine($"Macros loaded: {string.Join(", ", loaded.Keys)}");
+            active = map;
+            Logger.WriteLine($"Macros active (profile {MacroStore.ActiveProfile + 1}): " +
+                string.Join(", ", map.Select(kv => $"{kv.Key}={kv.Value?.Name ?? "blocked"}")));
             UpdateHook();
         }
 
@@ -232,7 +194,7 @@ namespace GHelper.Input
         static readonly object hookLock = new();
         static readonly NativeMethodsLL.LowLevelKeyboardProc hookProc = HookCallback; // keep delegate alive
 
-        static bool HookNeeded => macros.Count > 0 || recording;
+        static bool HookNeeded => active.Count > 0 || recording;
 
         static void UpdateHook()
         {
@@ -307,9 +269,9 @@ namespace GHelper.Input
                         return (IntPtr)1; // swallow while recording so shortcuts don't fire
                     }
 
-                    if (IsTrigger(key) && macros.TryGetValue(key, out var macro))
+                    if (IsTrigger(key) && active.TryGetValue(key, out var macro))
                     {
-                        OnTrigger(macro, down);
+                        if (macro is not null) OnTrigger(key, macro, down);
                         return (IntPtr)1; // swallow F13–F24 so nothing else sees it
                     }
                 }
@@ -317,9 +279,8 @@ namespace GHelper.Input
             return NativeMethodsLL.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
         }
 
-        static void OnTrigger(Macro macro, bool down)
+        static void OnTrigger(Keys trigger, MacroDef macro, bool down)
         {
-            Keys trigger = macro.Trigger;
             if (down)
             {
                 if (!triggersDown.Add(trigger)) return; // auto-repeat
@@ -327,14 +288,14 @@ namespace GHelper.Input
                 switch (macro.Mode)
                 {
                     case MacroMode.Once:
-                        if (!IsPlaying(trigger)) Play(macro, loop: false);
+                        if (!IsPlaying(trigger)) Play(trigger, macro, loop: false);
                         break;
                     case MacroMode.Hold:
-                        Play(macro, loop: true);
+                        Play(trigger, macro, loop: true);
                         break;
                     case MacroMode.Toggle:
                         if (IsPlaying(trigger)) Stop(trigger);
-                        else Play(macro, loop: true);
+                        else Play(trigger, macro, loop: true);
                         break;
                 }
             }
@@ -367,45 +328,47 @@ namespace GHelper.Input
                 foreach (var cts in playing.Values) cts.Cancel();
         }
 
-        static void Play(Macro macro, bool loop)
+        static void Play(Keys trigger, MacroDef macro, bool loop)
         {
             var cts = new CancellationTokenSource();
             lock (playLock)
             {
-                if (playing.TryGetValue(macro.Trigger, out var old)) old.Cancel();
-                playing[macro.Trigger] = cts;
+                if (playing.TryGetValue(trigger, out var old)) old.Cancel();
+                playing[trigger] = cts;
             }
 
+            var steps = macro.Steps; // cached, already parsed
             var thread = new Thread(() =>
             {
-                try { Run(macro, loop, cts.Token); }
-                catch (Exception ex) { Logger.WriteLine($"Macro {macro.Trigger} error: {ex.Message}"); }
+                try { Run(steps, loop, cts.Token); }
+                catch (Exception ex) { Logger.WriteLine($"Macro \"{macro.Name}\" error: {ex.Message}"); }
                 finally
                 {
                     lock (playLock)
-                        if (playing.TryGetValue(macro.Trigger, out var cur) && cur == cts) playing.Remove(macro.Trigger);
+                        if (playing.TryGetValue(trigger, out var cur) && cur == cts) playing.Remove(trigger);
                     cts.Dispose();
                 }
             })
             {
                 IsBackground = true,
-                Name = "Macro " + macro.Trigger,
+                Name = "Macro " + trigger,
                 Priority = ThreadPriority.AboveNormal,
             };
             thread.Start();
+            MacroTriggered?.Invoke(macro.Id);
         }
 
-        static void Run(Macro macro, bool loop, CancellationToken ct)
+        static void Run(IReadOnlyList<MacroStep> steps, bool loop, CancellationToken ct)
         {
             var held = new HashSet<Keys>();
-            int totalWait = macro.Steps.Where(s => s.Kind == MacroStepKind.Wait).Sum(s => s.Ms);
+            int totalWait = steps.Where(s => s.Kind == MacroStepKind.Wait).Sum(s => s.Ms);
 
             NativeMethodsLL.timeBeginPeriod(1);
             try
             {
                 do
                 {
-                    foreach (var step in macro.Steps)
+                    foreach (var step in steps)
                     {
                         if (ct.IsCancellationRequested) return;
                         switch (step.Kind)

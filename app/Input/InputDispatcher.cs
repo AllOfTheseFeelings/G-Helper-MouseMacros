@@ -147,6 +147,7 @@ namespace GHelper.Input
 
         public void RegisterKeys()
         {
+            MacroBindings.SyncMice();
             hook.UnregisterAll();
 
             string actionM1 = AppConfig.GetString("m1");

@@ -138,7 +138,7 @@ namespace GHelper
 
 
             inputDispatcher = new InputDispatcher();
-            MacroEngine.Reload();
+            MacroStore.Load();
 
             settingsForm.InitAura();
             settingsForm.InitMatrix();
