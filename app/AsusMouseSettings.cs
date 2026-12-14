@@ -974,6 +974,34 @@ namespace GHelper
             };
             btnReset.Click += ButtonResetBindings_Click;
             panelLeft.Controls.Add(btnReset);
+
+            // Macros button: record keyboard macros played when a button sends F13–F24
+            var btnMacros = new UI.RButton
+            {
+                Text = "Macros (F13–F24)…",
+                Location = new Point((int)(14 * s), btnReset.Bottom + (int)(8 * s)),
+                Size = new Size((int)(466 * s), (int)(50 * s)),
+                FlatStyle = FlatStyle.Flat,
+                Margin = new Padding((int)(4 * s), (int)(8 * s), (int)(4 * s), (int)(8 * s)),
+                BackColor = SystemColors.ButtonHighlight,
+                ForeColor = SystemColors.ControlText,
+                BorderColor = Color.Transparent,
+                BorderRadius = 2,
+                Activated = false,
+                Secondary = false,
+                UseVisualStyleBackColor = false,
+            };
+            btnMacros.Click += ButtonMacros_Click;
+            panelLeft.Controls.Add(btnMacros);
+        }
+
+        private static MacroEditor? macroEditor;
+
+        private void ButtonMacros_Click(object? sender, EventArgs e)
+        {
+            if (macroEditor is null || macroEditor.IsDisposed) macroEditor = new MacroEditor();
+            macroEditor.Show();
+            macroEditor.Activate();
         }
 
         private void ButtonBindingsNormal_Click(object? sender, EventArgs e) => SetBindingLayer(false);

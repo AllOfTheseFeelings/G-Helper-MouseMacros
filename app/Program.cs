@@ -138,6 +138,7 @@ namespace GHelper
 
 
             inputDispatcher = new InputDispatcher();
+            MacroEngine.Reload();
 
             settingsForm.InitAura();
             settingsForm.InitMatrix();
@@ -480,6 +481,7 @@ namespace GHelper
                 trayIcon.Dispose();
             }
 
+            MacroEngine.Shutdown();
             PeripheralsProvider.UnregisterForDeviceEvents();
             clamshellControl.UnregisterDisplayEvents();
             NativeMethods.UnregisterPowerSettingNotification(unRegPowerNotify);
